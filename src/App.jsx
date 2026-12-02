@@ -135,31 +135,37 @@ function OnboardingScreen({ onDone, onCreateCategory }) {
 }
 
 // ─── Period Helpers ────────────────────────────────────────────────────────────
-function getPeriodStart(interval, customDays, anchor) {
+// resetDay: 1–28, the day-of-month when the global budget resets
+function getPeriodStart(resetDay) {
   const now = new Date();
-  if (interval === "daily") {
-    const d = new Date(now); d.setHours(0,0,0,0); return d.toISOString();
+  const day = resetDay || 1;
+  // If today is on or after the reset day this month, period started this month
+  // Otherwise it started last month
+  let year = now.getFullYear();
+  let month = now.getMonth();
+  if (now.getDate() < day) {
+    month -= 1;
+    if (month < 0) { month = 11; year -= 1; }
   }
-  if (interval === "weekly") {
-    const d = new Date(now); d.setHours(0,0,0,0); d.setDate(d.getDate()-d.getDay()); return d.toISOString();
-  }
-  if (interval === "monthly") {
-    const d = new Date(now); d.setHours(0,0,0,0); d.setDate(1); return d.toISOString();
-  }
-  if (interval === "custom") {
-    const days = Math.max(parseInt(customDays)||30, 1);
-    const base = anchor ? new Date(anchor) : new Date(now.getFullYear(), now.getMonth(), 1);
-    const elapsed = Math.floor((now - base) / (86400000 * days));
-    const d = new Date(base); d.setDate(d.getDate() + elapsed * days); d.setHours(0,0,0,0);
-    return d.toISOString();
-  }
-  return new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+  // Clamp day to valid range for that month
+  const maxDay = new Date(year, month + 1, 0).getDate();
+  const clampedDay = Math.min(day, maxDay);
+  const d = new Date(year, month, clampedDay, 0, 0, 0, 0);
+  return d.toISOString();
 }
 
-function intervalLabel(interval, customDays) {
-  if (interval === "custom") return `Every ${customDays||30}d`;
-  return interval.charAt(0).toUpperCase() + interval.slice(1);
+// Returns the ISO string for the NEXT period start after a given period start
+function getNextPeriodStart(periodStartISO, resetDay) {
+  const ps = new Date(periodStartISO);
+  let year = ps.getFullYear();
+  let month = ps.getMonth() + 1; // next month
+  if (month > 11) { month = 0; year += 1; }
+  const maxDay = new Date(year, month + 1, 0).getDate();
+  const clampedDay = Math.min(resetDay || 1, maxDay);
+  return new Date(year, month, clampedDay, 0, 0, 0, 0).toISOString();
 }
+
+function intervalLabel() { return "Monthly"; }
 
 function uid() { return "x" + Math.random().toString(36).slice(2,10); }
 function fmt(n) {
@@ -180,22 +186,22 @@ const INIT_CATS = loadStorage("sqrl_cats", DEFAULT_CATS);
 const INIT_TXN  = loadStorage("sqrl_txns", DEFAULT_TXN);
 
 // ─── Budget Math ──────────────────────────────────────────────────────────────
-function currentTxns(catId, allTxns, cat) {
-  const ps = getPeriodStart(cat.interval, cat.customDays, cat.anchor);
+function currentTxns(catId, allTxns, resetDay) {
+  const ps = getPeriodStart(resetDay);
   return (allTxns[catId]||[]).filter(t => t.date >= ps);
 }
-function spentAmt(catId, allTxns, cat) {
-  return currentTxns(catId,allTxns,cat).reduce((s,t)=>s+t.amount,0);
+function spentAmt(catId, allTxns, resetDay) {
+  return currentTxns(catId,allTxns,resetDay).reduce((s,t)=>s+t.amount,0);
 }
 function effectiveBudget(cat, rollover) {
   return cat.budget + (rollover[cat.id]?.amount||0);
 }
-function remainingAmt(cat, allTxns, rollover) {
-  return effectiveBudget(cat,rollover) - spentAmt(cat.id,allTxns,cat);
+function remainingAmt(cat, allTxns, rollover, resetDay) {
+  return effectiveBudget(cat,rollover) - spentAmt(cat.id,allTxns,resetDay);
 }
-function pctSpent(cat, allTxns, rollover) {
+function pctSpent(cat, allTxns, rollover, resetDay) {
   const eb = effectiveBudget(cat,rollover); if(eb<=0)return 1;
-  return Math.min(Math.max(spentAmt(cat.id,allTxns,cat)/eb,0),1);
+  return Math.min(Math.max(spentAmt(cat.id,allTxns,resetDay)/eb,0),1);
 }
 
 // ─── Ring ─────────────────────────────────────────────────────────────────────
@@ -271,15 +277,11 @@ function CatEditor({cat, onSave, onDelete, onClose}) {
   const isNew = !cat.id;
   const [name, setName]           = useState(cat.name||"");
   const [budget, setBudget]       = useState(cat.budget?String(cat.budget):"");
-  const [interval, setInterval]   = useState(cat.interval||"monthly");
-  const [customDays, setCustomDays] = useState(cat.customDays||"30");
-  const INTERVALS = ["daily","weekly","monthly","custom"];
+
 
   function save() {
     if(!name.trim()||!parseFloat(budget))return;
-    onSave({id:cat.id||uid(),name:name.trim(),budget:parseFloat(budget),
-      interval,customDays:interval==="custom"?customDays:null,
-      anchor:cat.anchor||new Date().toISOString()});
+    onSave({id:cat.id||uid(),name:name.trim(),budget:parseFloat(budget)});
   }
 
   return (
@@ -304,38 +306,6 @@ function CatEditor({cat, onSave, onDelete, onClose}) {
               onChange={e=>{ const v=e.target.value; if(/^\d*\.?\d*$/.test(v)) setBudget(v); }}/>
           </div>
 
-          <label style={LBL}>Reset interval</label>
-          <div style={{display:"flex",gap:6,marginBottom:interval==="custom"?14:24}}>
-            {INTERVALS.map(iv=>(
-              <button key={iv} onClick={()=>setInterval(iv)} style={{
-                flex:1,padding:"9px 4px",border:"1px solid",
-                borderColor:interval===iv?"#1A1A1A":"#D6D0C8",
-                background:interval===iv?"#1A1A1A":"transparent",
-                color:interval===iv?"#F5F1EB":"#888",
-                borderRadius:3,cursor:"pointer",fontSize:9,
-                fontFamily:"'DM Mono',monospace",letterSpacing:"0.1em",textTransform:"uppercase"}}>
-                {iv}
-              </button>
-            ))}
-          </div>
-
-          {interval==="custom"&&(
-            <div style={{marginBottom:24}}>
-              <label style={LBL}>Days per period</label>
-              <div style={{display:"flex",alignItems:"center",gap:10,
-                borderBottom:"1px solid #D6D0C8",paddingBottom:6}}>
-                <input style={{fontSize:22,fontWeight:300,fontFamily:"'Outfit',sans-serif",
-                  color:"#1A1A1A",border:"none",background:"transparent",outline:"none",
-                  width:72,letterSpacing:"-0.01em"}}
-                  type="text" inputMode="numeric" pattern="[0-9]*" placeholder="30"
-                  value={customDays}
-                  onChange={e=>{ const v=e.target.value; if(/^\d*$/.test(v)) setCustomDays(v); }}/>
-                <span style={{fontSize:11,fontFamily:"'DM Mono',monospace",color:"#AAA",
-                  letterSpacing:"0.1em",textTransform:"uppercase"}}>days</span>
-              </div>
-            </div>
-          )}
-
           <button style={BPRIM} onClick={save}>{isNew?"Create category":"Save changes"}</button>
           {!isNew&&onDelete&&(
             <button style={{...BSEC,color:"#C0392B",borderColor:"rgba(192,57,43,0.2)",marginTop:8}}
@@ -357,7 +327,9 @@ export default function BudgetApp() {
   const [cats,    setCats]    = useState(INIT_CATS);
   const [txns,    setTxns]    = useState(INIT_TXN);
   const [rollover,setRollover]= useState(loadStorage("sqrl_rollover", {}));
+  const [resetDay,setResetDay]= useState(loadStorage("sqrl_resetDay", 1));
   const [view,    setView]    = useState("dashboard");
+  const [showSettings, setShowSettings] = useState(false);
   const [activeId,setActiveId]= useState(null);
   const [amount,  setAmount]  = useState("");
   const [desc,    setDesc]    = useState("");
@@ -392,9 +364,10 @@ export default function BudgetApp() {
     setRollover(prev=>{
       const next={...prev};
       let changed=false;
+      const ps = getPeriodStart(resetDay);
       cats.forEach(cat=>{
-        const ps=getPeriodStart(cat.interval,cat.customDays,cat.anchor);
         const stored=next[cat.id];
+        // Only roll over if we've moved to a new period
         if(!stored||stored.periodStart!==ps){
           let leftover=0;
           if(stored){
@@ -402,15 +375,51 @@ export default function BudgetApp() {
               .filter(t=>t.date>=stored.periodStart&&t.date<ps)
               .reduce((s,t)=>s+t.amount,0);
             const prevBudget=cat.budget+(stored.amount||0);
-            leftover=Math.max(prevBudget-prevSpent,0);
+            // Allow negative rollover (overspend carries forward as debt)
+            leftover=prevBudget-prevSpent;
           }
           next[cat.id]={periodStart:ps,amount:leftover};
           changed=true;
         }
       });
+
+      // ── Balance rollovers: apply surplus from positive cats to negative cats ──
+      if(changed){
+        const surplus = cats.reduce((s,cat)=>s+Math.max(next[cat.id]?.amount||0,0),0)
+                      - cats.reduce((s,cat)=>s+Math.max(cat.budget+(next[cat.id]?.amount||0),0),0);
+        // Find total surplus and total deficit
+        let totalSurplus = cats.reduce((s,cat)=>{
+          const ro=next[cat.id]?.amount||0; return s+(ro>0?ro:0);
+        },0);
+        let totalDeficit = cats.reduce((s,cat)=>{
+          const ro=next[cat.id]?.amount||0; return s+(ro<0?Math.abs(ro):0);
+        },0);
+        if(totalSurplus>0&&totalDeficit>0){
+          const transferable=Math.min(totalSurplus,totalDeficit);
+          const deficitCats=cats.filter(cat=>(next[cat.id]?.amount||0)<0);
+          const surplusCats=cats.filter(cat=>(next[cat.id]?.amount||0)>0);
+          // Distribute proportionally to deficit categories
+          deficitCats.forEach(cat=>{
+            const deficit=Math.abs(next[cat.id].amount);
+            const share=(deficit/totalDeficit)*transferable;
+            next[cat.id]={...next[cat.id],amount:next[cat.id].amount+share,balanced:share};
+          });
+          // Deduct proportionally from surplus categories
+          surplusCats.forEach(cat=>{
+            const surplus=next[cat.id].amount;
+            const share=(surplus/totalSurplus)*transferable;
+            next[cat.id]={...next[cat.id],amount:next[cat.id].amount-share};
+          });
+          changed=true;
+        }
+      }
+
       return changed?next:prev;
     });
-  },[cats]);
+  },[cats,resetDay]);
+
+  // ── Persist resetDay ──
+  useEffect(()=>{ try { localStorage.setItem("sqrl_resetDay", JSON.stringify(resetDay)); } catch(e){} }, [resetDay]);
 
   // ── Persist to localStorage ──
   useEffect(()=>{ try { localStorage.setItem("sqrl_cats", JSON.stringify(cats)); } catch(e){} }, [cats]);
@@ -462,7 +471,7 @@ export default function BudgetApp() {
   }
 
   function sortedTxns(catId,cat){
-    const list=[...currentTxns(catId,txns,cat)];
+    const list=[...currentTxns(catId,txns,resetDay)];
     return sort==="amount"?list.sort((a,b)=>b.amount-a.amount):list.sort((a,b)=>new Date(b.date)-new Date(a.date));
   }
 
@@ -492,14 +501,23 @@ export default function BudgetApp() {
               <span style={{fontSize:10,fontFamily:"'DM Mono',monospace",color:"#AAA",letterSpacing:"0.1em"}}>
                 {todayStr}
               </span>
-              <button onClick={()=>setEditCat({})}
-                style={{display:"flex",alignItems:"center",gap:5,
-                  background:"#1A1A1A",border:"none",borderRadius:20,cursor:"pointer",
-                  padding:"7px 13px 7px 10px",lineHeight:1}}>
-                <span style={{fontSize:16,color:"#F5F1EB",lineHeight:1,marginTop:-1}}>+</span>
-                <span style={{fontSize:10,fontFamily:"'DM Mono',monospace",letterSpacing:"0.12em",
-                  textTransform:"uppercase",color:"#F5F1EB"}}>New Category</span>
-              </button>
+              <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                <button onClick={()=>setShowSettings(true)}
+                  style={{background:"transparent",border:"1px solid #D6D0C8",borderRadius:20,
+                    cursor:"pointer",padding:"7px 12px",lineHeight:1,
+                    fontSize:10,fontFamily:"'DM Mono',monospace",letterSpacing:"0.12em",
+                    textTransform:"uppercase",color:"#888"}}>
+                  Settings
+                </button>
+                <button onClick={()=>setEditCat({})}
+                  style={{display:"flex",alignItems:"center",gap:5,
+                    background:"#1A1A1A",border:"none",borderRadius:20,cursor:"pointer",
+                    padding:"7px 13px 7px 10px",lineHeight:1}}>
+                  <span style={{fontSize:16,color:"#F5F1EB",lineHeight:1,marginTop:-1}}>+</span>
+                  <span style={{fontSize:10,fontFamily:"'DM Mono',monospace",letterSpacing:"0.12em",
+                    textTransform:"uppercase",color:"#F5F1EB"}}>New Category</span>
+                </button>
+              </div>
             </div>
           </div>
           <div style={{marginTop:20}}>
@@ -527,8 +545,8 @@ export default function BudgetApp() {
             </div>
           )}
           {cats.map(cat=>{
-            const rem=remainingAmt(cat,txns,rollover);
-            const p=pctSpent(cat,txns,rollover);
+            const rem=remainingAmt(cat,txns,rollover,resetDay);
+            const p=pctSpent(cat,txns,rollover,resetDay);
             const ro=rollover[cat.id]?.amount||0;
             return (
               <div key={cat.id}>
@@ -550,8 +568,10 @@ export default function BudgetApp() {
                       </div>
                       <div style={{fontSize:10,fontFamily:"'DM Mono',monospace",color:"#AAA",
                         letterSpacing:"0.1em",textTransform:"uppercase",display:"flex",gap:8,flexWrap:"wrap"}}>
-                        <span>{intervalLabel(cat.interval,cat.customDays)} · {fmt(cat.budget)}</span>
-                        {ro!==0&&<span style={{color:ro>0?"#4A7C59":"#C0392B"}}>{ro>0?"+":""}{fmt(ro)} rollover</span>}
+                        <span>Monthly · {fmt(cat.budget)}</span>
+                        {ro!==0&&<span style={{color:ro>0?"#4A7C59":"#C0392B"}}>
+                          {ro>0?`+${fmt(ro)} rollover`:`−${fmt(Math.abs(ro))} overspend`}
+                        </span>}
                       </div>
                     </div>
                     <div style={{textAlign:"right",flexShrink:0}}>
@@ -561,7 +581,7 @@ export default function BudgetApp() {
                       </div>
                       <div style={{fontSize:10,fontFamily:"'DM Mono',monospace",color:"#AAA",
                         letterSpacing:"0.06em",marginTop:2}}>
-                        {fmt(spentAmt(cat.id,txns,cat))} spent
+                        {fmt(spentAmt(cat.id,txns,resetDay))} spent
                       </div>
                     </div>
                   </div>
@@ -633,7 +653,7 @@ export default function BudgetApp() {
               <div style={{padding:"0 24px 16px",borderBottom:"1px solid #D6D0C8"}}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
                   <div>
-                    <div style={MLBL}>{intervalLabel(activeCat.interval,activeCat.customDays)} budget</div>
+                    <div style={MLBL}>{intervalLabel()} budget</div>
                     <div style={{fontSize:22,fontWeight:500,color:"#1A1A1A",letterSpacing:"-0.02em",marginTop:4}}>
                       {activeCat.name}
                     </div>
@@ -648,27 +668,32 @@ export default function BudgetApp() {
               </div>
 
               <div style={{padding:"16px 24px",borderBottom:"1px solid #D6D0C8"}}>
-                {(rollover[activeId]?.amount||0)>0&&(
+                {(rollover[activeId]?.amount||0)!==0&&(
                   <div style={{display:"flex",alignItems:"center",marginBottom:10,
-                    padding:"7px 10px",background:"rgba(74,124,89,0.08)",borderRadius:3}}>
+                    padding:"7px 10px",
+                    background:(rollover[activeId]?.amount||0)>0?"rgba(74,124,89,0.08)":"rgba(192,57,43,0.07)",
+                    borderRadius:3}}>
                     <span style={{fontSize:9,fontFamily:"'DM Mono',monospace",letterSpacing:"0.12em",
-                      textTransform:"uppercase",color:"#4A7C59"}}>
-                      ↩ {fmt(rollover[activeId].amount)} carried forward from last period
+                      textTransform:"uppercase",
+                      color:(rollover[activeId]?.amount||0)>0?"#4A7C59":"#C0392B"}}>
+                      {(rollover[activeId]?.amount||0)>0
+                        ? `↩ ${fmt(rollover[activeId].amount)} carried forward`
+                        : `↩ ${fmt(Math.abs(rollover[activeId].amount))} overspend carried forward`}
                     </span>
                   </div>
                 )}
                 <div style={{height:3,background:"#E0DBD3",borderRadius:2,overflow:"hidden",marginBottom:8}}>
                   <div style={{height:"100%",borderRadius:2,
-                    width:`${Math.min(pctSpent(activeCat,txns,rollover)*100,100)}%`,
-                    background:pctSpent(activeCat,txns,rollover)>=1?"#C0392B"
-                      :pctSpent(activeCat,txns,rollover)>0.75?"#D97706":"#1A1A1A",
+                    width:`${Math.min(pctSpent(activeCat,txns,rollover,resetDay)*100,100)}%`,
+                    background:pctSpent(activeCat,txns,rollover,resetDay)>=1?"#C0392B"
+                      :pctSpent(activeCat,txns,rollover,resetDay)>0.75?"#D97706":"#1A1A1A",
                     transition:"width 0.55s cubic-bezier(0.4,0,0.2,1)"}}/>
                 </div>
                 <div style={{display:"flex",justifyContent:"space-between",fontSize:10,
                   fontFamily:"'DM Mono',monospace",color:"#AAA",letterSpacing:"0.06em"}}>
-                  <span>{fmt(spentAmt(activeId,txns,activeCat))} spent</span>
-                  <span style={{color:remainingAmt(activeCat,txns,rollover)<0?"#C0392B":"inherit",fontWeight:500}}>
-                    {fmt(remainingAmt(activeCat,txns,rollover))} left
+                  <span>{fmt(spentAmt(activeId,txns,resetDay))} spent</span>
+                  <span style={{color:remainingAmt(activeCat,txns,rollover,resetDay)<0?"#C0392B":"inherit",fontWeight:500}}>
+                    {fmt(remainingAmt(activeCat,txns,rollover,resetDay))} left
                   </span>
                   <span>{fmt(effectiveBudget(activeCat,rollover))} total</span>
                 </div>
@@ -704,13 +729,13 @@ export default function BudgetApp() {
               </div>
 
               <div style={{maxHeight:300,overflowY:"auto"}}>
-                {sortedTxns(activeId,activeCat).length===0?(
+                {sortedTxns(activeId).length===0?(
                   <div style={{padding:"32px 24px",textAlign:"center",fontSize:12,
                     fontFamily:"'DM Mono',monospace",color:"#BBB",letterSpacing:"0.08em"}}>
                     No expenses this period
                   </div>
                 ):(
-                  sortedTxns(activeId,activeCat).map(txn=>(
+                  sortedTxns(activeId).map(txn=>(
                     <SwipeRow key={txn.id} txn={txn} onDelete={()=>deleteTxn(activeId,txn.id)}/>
                   ))
                 )}
@@ -718,6 +743,56 @@ export default function BudgetApp() {
               <div style={{padding:"8px 24px 0",fontSize:9,fontFamily:"'DM Mono',monospace",
                 color:"#CCC",letterSpacing:"0.08em",textAlign:"center"}}>
                 ← swipe left to delete
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SETTINGS SHEET */}
+        {showSettings&&(
+          <div style={OVL} onClick={()=>setShowSettings(false)}>
+            <div style={SHT} onClick={e=>e.stopPropagation()}>
+              <div style={HDL}/>
+              <div style={{padding:"0 24px 16px",borderBottom:"1px solid #D6D0C8"}}>
+                <div style={MLBL}>Budget settings</div>
+              </div>
+              <div style={{padding:"20px 24px 0"}}>
+                <label style={LBL}>Monthly reset date</label>
+                <div style={{fontSize:12,fontFamily:"'DM Mono',monospace",color:"#AAA",
+                  letterSpacing:"0.06em",marginBottom:14}}>
+                  Budget resets on the {resetDay}{resetDay===1?"st":resetDay===2?"nd":resetDay===3?"rd":"th"} of each month.
+                  All categories share this date.
+                </div>
+                <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:28}}>
+                  {[1,5,10,14,15,20,25,28].map(d=>(
+                    <button key={d} onClick={()=>setResetDay(d)} style={{
+                      width:46,padding:"9px 0",border:"1px solid",
+                      borderColor:resetDay===d?"#1A1A1A":"#D6D0C8",
+                      background:resetDay===d?"#1A1A1A":"transparent",
+                      color:resetDay===d?"#F5F1EB":"#888",
+                      borderRadius:3,cursor:"pointer",fontSize:12,
+                      fontFamily:"'DM Mono',monospace",letterSpacing:"0.06em",
+                      textTransform:"uppercase"}}>
+                      {d}
+                    </button>
+                  ))}
+                </div>
+                <label style={LBL}>Custom reset date (1–28)</label>
+                <div style={{display:"flex",alignItems:"center",gap:10,
+                  borderBottom:"1px solid #D6D0C8",paddingBottom:6,marginBottom:28}}>
+                  <input style={{fontSize:22,fontWeight:300,fontFamily:"'Outfit',sans-serif",
+                    color:"#1A1A1A",border:"none",background:"transparent",outline:"none",
+                    width:72,letterSpacing:"-0.01em"}}
+                    type="text" inputMode="numeric" pattern="[0-9]*" placeholder="1"
+                    value={resetDay}
+                    onChange={e=>{
+                      const v=parseInt(e.target.value)||1;
+                      setResetDay(Math.min(Math.max(v,1),28));
+                    }}/>
+                  <span style={{fontSize:11,fontFamily:"'DM Mono',monospace",color:"#AAA",
+                    letterSpacing:"0.1em",textTransform:"uppercase"}}>of the month</span>
+                </div>
+                <button style={BPRIM} onClick={()=>setShowSettings(false)}>Done</button>
               </div>
             </div>
           </div>
